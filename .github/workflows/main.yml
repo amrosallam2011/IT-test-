@@ -1,0 +1,139 @@
+# Save as: .github/workflows/build.yml
+# Commit it together with it-automation-platform.zip in the repository root.
+# Builds an installable Android APK that wraps the Ops Console dashboard (Capacitor + static Next.js export).
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_url:
+        description: "Public URL of the platform API the app talks to (e.g. https://ops.example.com:8000)"
+        required: false
+        type: string
+      zip_path:
+        description: "Path of the project zip in the repo"
+        required: false
+        default: "it-automation-platform.zip"
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - "it-automation-platform.zip"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: read
+
+env:
+  APP_ID: com.opsconsole.app
+  APP_NAME: Ops Console
+  # Manual runs use the input; push runs use the repository variable PLATFORM_API_URL
+  # (Settings > Secrets and variables > Actions > Variables).
+  API_URL: ${{ inputs.api_url || vars.PLATFORM_API_URL }}
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check API URL
+        run: |
+          if [ -z "${API_URL}" ]; then
+            echo "::error::Set the api_url input or the PLATFORM_API_URL repository variable (a phone cannot reach 'localhost')."
+            exit 1
+          fi
+          case "${API_URL}" in http://*|https://*) ;; *) echo "::error::API URL must start with http:// or https://"; exit 1 ;; esac
+          echo "API_URL=${API_URL%/}" >> "$GITHUB_ENV"
+
+      - name: Unzip the project
+        env:
+          ZIP_PATH: ${{ inputs.zip_path }}
+        run: |
+          set -euo pipefail
+          ZIP="${ZIP_PATH:-it-automation-platform.zip}"
+          if [ -f "$ZIP" ]; then
+            rm -rf _src && mkdir _src
+            unzip -q "$ZIP" -d _src
+            ROOT=_src
+          else
+            echo "No zip at '$ZIP' - using the repository contents directly"
+            ROOT=.
+          fi
+          PKG="$(find "$ROOT" -path '*/frontend/package.json' -not -path '*/node_modules/*' | head -n1)"
+          if [ -z "$PKG" ]; then echo "::error::frontend/package.json not found"; exit 1; fi
+          echo "FRONTEND=$(dirname "$PKG")" >> "$GITHUB_ENV"
+          echo "Frontend directory: $(dirname "$PKG")"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Switch the Next.js app to a static export
+        working-directory: ${{ env.FRONTEND }}
+        run: |
+          cat > next.config.js <<'CFG'
+          /** Static export so the UI can be bundled inside the APK. */
+          module.exports = {
+            output: "export",
+            trailingSlash: true,
+            reactStrictMode: true,
+            images: { unoptimized: true },
+            eslint: { ignoreDuringBuilds: true },
+          };
+          CFG
+
+      - name: Install dependencies (app + Capacitor 6)
+        working-directory: ${{ env.FRONTEND }}
+        run: |
+          npm install --no-audit --no-fund
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+      - name: Build the web UI
+        working-directory: ${{ env.FRONTEND }}
+        env:
+          NEXT_PUBLIC_API_URL: ${{ env.API_URL }}
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: npm run build   # writes ./out
+
+      - name: Create the Android project
+        working-directory: ${{ env.FRONTEND }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const https = process.env.API_URL.startsWith("https://");
+            const cfg = {
+              appId: process.env.APP_ID,
+              appName: process.env.APP_NAME,
+              webDir: "out",
+              server: { androidScheme: https ? "https" : "http", cleartext: !https }
+            };
+            require("fs").writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+          '
+          npx cap add android
+          npx cap sync android
+          if [[ "${API_URL}" == http://* ]]; then
+            # Android 9+ blocks plain-HTTP API calls unless explicitly allowed.
+            sed -i 's/<application/<application android:usesCleartextTraffic="true"/' android/app/src/main/AndroidManifest.xml
+          fi
+
+      - name: Build the debug APK
+        working-directory: ${{ env.FRONTEND }}/android
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ops-console-apk
+          path: ${{ env.FRONTEND }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
