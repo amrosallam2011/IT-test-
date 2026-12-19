@@ -122,6 +122,15 @@ jobs:
             # Android 9+ blocks plain-HTTP API calls unless explicitly allowed.
             sed -i 's/<application/<application android:usesCleartextTraffic="true"/' android/app/src/main/AndroidManifest.xml
           fi
+          # Android's asset packer silently drops folders that start with "_" and Next.js keeps all
+          # of its JavaScript in _next/. Without this the app opens to a blank screen.
+          node -e '
+            const fs = require("fs"); const p = "android/app/build.gradle";
+            let s = fs.readFileSync(p, "utf8");
+            s = s.replace(/^android \{/m, "android {\n    androidResources {\n        ignoreAssetsPattern \"!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~\"\n    }");
+            fs.writeFileSync(p, s);
+          '
+          grep -n -A3 "androidResources" android/app/build.gradle
 
       - name: Build the debug APK
         working-directory: ${{ env.FRONTEND }}/android
@@ -129,6 +138,13 @@ jobs:
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+
+      - name: Verify the web files are inside the APK
+        run: |
+          APK="${FRONTEND}/android/app/build/outputs/apk/debug/app-debug.apk"
+          unzip -l "$APK" | grep -q "assets/public/_next/static/" || { echo "::error::Next.js files (_next) are missing from the APK"; exit 1; }
+          unzip -l "$APK" | grep -q "assets/public/index.html" || { echo "::error::index.html is missing from the APK"; exit 1; }
+          echo "Web assets are packaged correctly"
 
       - name: Upload the APK
         uses: actions/upload-artifact@v4
